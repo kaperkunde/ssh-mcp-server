@@ -575,7 +575,7 @@ export class CommandLineParser {
         allowedHosts: login ? [...(allowedHosts ?? []), new URL(login.publicUrl).host] : allowedHosts,
         allowedOrigins: this.parseHttpAllowList(values["http-allowed-origins"], "origins"),
         token,
-        login,
+        ...(login && { login }),
       },
     };
   }
