@@ -13,7 +13,7 @@ export async function generateLoginKey(passphrase: string) {
   return {
     encryptedKey: await encryptPrivateKey(pair.private, passphrase),
     publicKey: pair.public,
-    clientId: randomBytes(24).toString("base64url"),
+    clientId: randomBytes(24).toString("hex"),
   };
 }
 
