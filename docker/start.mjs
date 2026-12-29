@@ -9,8 +9,13 @@ function fail(message) {
 }
 
 const env = process.env;
-if ((env.SSH_MCP_HTTP_TOKEN ?? "").trim().length < 32) {
+const loginMode = Boolean(env.SSH_MCP_ENCRYPTED_KEY?.trim());
+if (env.SSH_MCP_ENCRYPTED_KEY && !loginMode) fail("SSH_MCP_ENCRYPTED_KEY is blank");
+if (!loginMode && (env.SSH_MCP_HTTP_TOKEN ?? "").trim().length < 32) {
   fail("SSH_MCP_HTTP_TOKEN is missing or shorter than 32 characters");
+}
+if (loginMode && env.SSH_MCP_PRIVATE_KEY_BASE64) {
+  fail("Remove SSH_MCP_PRIVATE_KEY_BASE64: with SSH_MCP_ENCRYPTED_KEY, that must be the only key");
 }
 
 let configFile = env.SSH_MCP_CONFIG_FILE ?? "/run/config/ssh.json";
@@ -41,4 +46,15 @@ process.argv.push(
   "--config-file", configFile,
 );
 if (env.SSH_MCP_PUBLIC_HOST) process.argv.push("--http-allowed-hosts", env.SSH_MCP_PUBLIC_HOST);
+if (loginMode) {
+  const options = {
+    "--login-url": env.SSH_MCP_LOGIN_URL,
+    "--login-client-id": env.SSH_MCP_LOGIN_CLIENT_ID,
+    "--login-minutes": env.SSH_MCP_LOGIN_MINUTES,
+    "--login-idle-minutes": env.SSH_MCP_LOGIN_IDLE_MINUTES,
+  };
+  // One argument each: a client ID may start with a dash.
+  for (const [name, value] of Object.entries(options)) if (value) process.argv.push(`${name}=${value}`);
+  if (env.SSH_MCP_TRUST_PROXY === "1") process.argv.push("--trust-proxy");
+}
 await import("./build/index.js");

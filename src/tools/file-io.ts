@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { toToolError } from "../utils/tool-error.js";
+import { audited } from "../login/audit.js";
 
 const connectionName = z
   .string()
@@ -51,7 +52,8 @@ export function registerFileIoTools(server: McpServer): void {
     },
     async ({ remotePath, offset, length, connectionName }) => {
       try {
-        const result = await sshManager.readFile(remotePath, { offset, length }, connectionName);
+        const result = await audited("read-file", connectionName, remotePath,
+          () => sshManager.readFile(remotePath, { offset, length }, connectionName));
         return { content: [{ type: "text", text: result }] };
       } catch (error: unknown) {
         return errorResult(error, "Failed to read file");
@@ -81,7 +83,8 @@ export function registerFileIoTools(server: McpServer): void {
     },
     async ({ remotePath, content, append, mode, connectionName }) => {
       try {
-        const result = await sshManager.writeFile(remotePath, content, { append, mode }, connectionName);
+        const result = await audited("write-file", connectionName, remotePath,
+          () => sshManager.writeFile(remotePath, content, { append, mode }, connectionName));
         return { content: [{ type: "text", text: result }] };
       } catch (error: unknown) {
         return errorResult(error, "Failed to write file");

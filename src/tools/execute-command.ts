@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { toToolError } from "../utils/tool-error.js";
+import { audited } from "../login/audit.js";
 
 /**
  * Register execute command tool
@@ -33,14 +34,8 @@ export function registerExecuteCommandTool(server: McpServer): void {
     },
     async ({ cmdString, directory, connectionName, timeout }) => {
       try {
-        const result = await sshManager.executeCommand(
-          cmdString,
-          directory,
-          connectionName,
-          {
-            timeout,
-          },
-        );
+        const result = await audited("execute-command", connectionName, cmdString,
+          () => sshManager.executeCommand(cmdString, directory, connectionName, { timeout }));
         return {
           content: [{ type: "text", text: result }],
         };

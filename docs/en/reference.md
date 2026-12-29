@@ -4,7 +4,7 @@
 
 When upgrading from 1.x, check Node.js, trusted host keys and remote directory permissions.
 
-[Runtime and protocol](#runtime-and-protocol) · [Host keys](#host-keys) · [SFTP paths](#sftp-paths) · [Streamable HTTP](#streamable-http) · [Deployment checklist](#deployment-checklist) · [CLI options](#cli-options)
+[Runtime and protocol](#runtime-and-protocol) · [Host keys](#host-keys) · [SFTP paths](#sftp-paths) · [Streamable HTTP](#streamable-http) · [Login mode](#login-mode) · [Deployment checklist](#deployment-checklist) · [CLI options](#cli-options)
 
 ## Runtime and protocol
 
@@ -83,6 +83,49 @@ For a reverse proxy, mapped container port or custom domain, allow the exact Hos
 ```
 
 The lists are independent and do not support wildcards. Include the scheme, hostname and non-default port in each origin, without a path or trailing slash. Extra hosts do not implicitly authorize origins. Origin validation neither enables CORS nor replaces bearer authentication.
+
+## Login mode
+
+With login mode the server never has a usable SSH key of its own. The key is stored encrypted, and only a person who signs in with the passphrase can unlock it, for a limited time. It works with clients that support OAuth and a client ID you enter yourself, such as Claude's custom connectors.
+
+1. Run `ssh-mcp-server keygen` in a terminal. It asks for a passphrase and prints the encrypted key, the public key and a client ID. Choose a strong passphrase: someone who steals the encrypted key can guess it offline, as often as they like.
+2. Add the public key to `authorized_keys` on the host.
+3. Start the server behind an HTTPS reverse proxy, with a connection that has no credential of its own:
+
+```bash
+ssh-mcp-server --mcp-transport http --config-file ssh-config.json \
+  --encrypted-key-file key.enc --login-url https://mcp.example.com --login-client-id CLIENT_ID
+```
+
+4. In the client, add `https://mcp.example.com/mcp`, choose your own OAuth client and enter the client ID. Leave the secret empty.
+
+| Option | Meaning |
+| --- | --- |
+| `--encrypted-key-file` | File with the encrypted key; or set `SSH_MCP_ENCRYPTED_KEY` to its content |
+| `--login-url` | Public address of the server, without a path |
+| `--login-client-id` | At least 20 characters. Someone who does not know it never sees the passphrase form |
+| `--login-redirect-uris` | Exact callback addresses, comma-separated (default: Claude's) |
+| `--login-minutes` | Hard end of a sign-in (default: 60) |
+| `--login-idle-minutes` | End after this long without a request or running tool call (default: 15) |
+| `--trust-proxy` | Take the client IP from the last `X-Forwarded-For` entry. Only behind a proxy that sets it |
+
+The server does not start if an HTTP token, a password, a private key, an agent or a sudo password is configured as well.
+
+**What happens to the key.** Signing in decrypts it. In between requests it is held in memory only, encrypted under the access token, of which the server keeps just a hash. It is decrypted only to open an SSH connection. SSH connections stay open between requests, but only a request with the current token can use them. The `lock` tool, the idle limit, the hard limit, a new sign-in and a restart each drop the key and close all connections, including one that is running a command. There is no refresh token. Background jobs keep running on the host; reading or stopping them needs a new sign-in.
+
+**Wrong passphrases.** From the third failure a client waits 10 seconds, then twice as long each time, up to 15 minutes. After 10 failures in a minute from anywhere, every attempt takes 5 seconds longer. A client that has not failed does not wait for the failures of others.
+
+Attempts are handled one at a time, with room for six to wait. Someone who knows the client ID and has several addresses can fill that queue, so the page keeps asking you to try again. The random client ID is what prevents this, so do not share it.
+
+**Audit log.** Each sign-in attempt, lock and tool call on a host is one `AUDIT` line in the log, with the client IP, host, command and exit code. Passphrases, tokens and keys are not logged, but commands are logged as sent. A secret typed into a command ends up in the log.
+
+**Threat model.**
+
+- It protects the key against someone who gets the disk, a backup or the environment variables. They can still guess passphrases on their own hardware. Each guess costs about a second and 128 MiB, so the strength of the passphrase decides how long that takes.
+- It does not protect against someone who controls the running server or its reverse proxy. They can read the passphrase or the key when you sign in.
+- While you are signed in, anyone with the access token can run commands. The client keeps that token.
+- JavaScript cannot guarantee that every copy of a secret is erased from memory. The passphrase and token strings stay until they are garbage collected.
+- Only enter the passphrase after starting the connection yourself. A link that someone sends you could sign in their app instead of yours.
 
 ## Deployment checklist
 

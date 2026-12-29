@@ -8,6 +8,8 @@ import {
 import { resolveSftpPath } from "../utils/sftp-path.js";
 import { findDefaultAgent } from "../utils/ssh-config-parser.js";
 import { hostVerifier } from "../utils/host-key.js";
+import { createKeyAgent } from "../login/key-agent.js";
+import { signedInRequest } from "../login/session.js";
 import { Logger } from "../utils/logger.js";
 import { collectSystemStatus } from "../utils/status-collector.js";
 import { ToolError } from "../utils/tool-error.js";
@@ -289,6 +291,8 @@ export class SSHConnectionManager {
   // needs one decoder for its whole lifetime rather than a decode per chunk.
   private shellDecoders: Map<string, StringDecoder> = new Map();
   private defaultName: string = "default";
+  private closures = 0;
+  private readonly connecting = new Set<() => void>();
 
   private constructor() {}
 
@@ -462,6 +466,10 @@ export class SSHConnectionManager {
    */
   private async connectOnce(key: string, config: SSHConfig): Promise<void> {
     const client = this.createClient();
+    const closures = this.closures;
+    // After closeConnections(), the state under this key belongs to a later attempt.
+    const isCurrent = () => closures === this.closures;
+    let forgetKey: (() => void) | undefined;
     await new Promise<void>(async (resolve, reject) => {
       let settled = false;
       const timeoutMs = this.getConnectionTimeoutMs(config);
@@ -473,7 +481,7 @@ export class SSHConnectionManager {
             true,
           ),
         );
-        this.invalidateConnection(key);
+        if (isCurrent()) this.invalidateConnection(key);
         try {
           client.destroy();
         } catch {
@@ -481,7 +489,11 @@ export class SSHConnectionManager {
         }
       }, timeoutMs);
 
-      const clearConnectionTimeout = () => clearTimeout(timeoutId);
+      const clearConnectionTimeout = () => {
+        clearTimeout(timeoutId);
+        this.connecting.delete(abort);
+        forgetKey?.();
+      };
 
       const resolveOnce = () => {
         if (settled) {
@@ -501,21 +513,31 @@ export class SSHConnectionManager {
         reject(error);
       };
 
+      const abort = () => {
+        rejectOnce(new ToolError("SSH_CONNECTION_FAILED", "The connections were closed while connecting"));
+        client.destroy();
+      };
+      this.connecting.add(abort);
+
       client.on("ready", async () => {
+        if (!isCurrent()) return;
         Logger.log(
           `Successfully connected to SSH server [${key}] ${config.host}:${config.port}`,
         );
 
         try {
           if (this.getTransportMode(config) === "shell") {
-            await this.initializeShellSession(client, key, config);
+            await this.initializeShellSession(client, key, config, isCurrent);
           }
+
+          if (!isCurrent()) return;
 
           this.clients.set(key, client);
           this.connected.set(key, true);
           this.scheduleStatusCollection(key);
           resolveOnce();
         } catch (error) {
+          if (!isCurrent()) return;
           this.connected.set(key, false);
           this.cleanupShellState(key, true);
           try {
@@ -537,7 +559,7 @@ export class SSHConnectionManager {
 
       client.on("error", (err: Error) => {
         // 失败尝试的迟到事件不能修改后续换钥尝试的状态。
-        if (settled && this.clients.get(key) !== client) {
+        if (!isCurrent() || (settled && this.clients.get(key) !== client)) {
           return;
         }
         this.connected.set(key, false);
@@ -554,7 +576,7 @@ export class SSHConnectionManager {
       });
 
       client.on("close", () => {
-        if (!settled || this.clients.get(key) === client) {
+        if (isCurrent() && (!settled || this.clients.get(key) === client)) {
           this.clearConnectionState(key);
         }
         Logger.log(`SSH connection [${key}] closed`, "info");
@@ -562,6 +584,15 @@ export class SSHConnectionManager {
 
       try {
         const { keyboard, ...sshConfig } = await this.buildClientConfig(key, config);
+        if (!isCurrent()) {
+          (sshConfig.sock as Duplex | undefined)?.destroy();
+          return;
+        }
+        if (config.keyFromLogin) {
+          const agent = createKeyAgent(require("ssh2"));
+          forgetKey = () => agent.forget();
+          sshConfig.agent = agent;
+        }
         // ssh2 通过事件下发交互提示，必须在连接前注册应答回调。
         if (keyboard) {
           client.on("keyboard-interactive", keyboard);
@@ -1517,6 +1548,22 @@ export class SSHConnectionManager {
   }
 
   /**
+   * Close every connection, also one still being made, and keep the configuration.
+   */
+  public closeConnections(): void {
+    this.closures++;
+    this.pendingConnections.clear();
+    const clients = [...this.clients.values()];
+    // Every key, not only connected ones: one still being made can have a shell already.
+    for (const key of Object.keys(this.configs)) {
+      this.cleanupShellState(key, true);
+      this.clearConnectionState(key);
+    }
+    for (const client of clients) client.destroy();
+    for (const abort of [...this.connecting]) abort();
+  }
+
+  /**
    * Disconnect SSH connection
    */
   public disconnect(): void {
@@ -1580,6 +1627,10 @@ export class SSHConnectionManager {
 
   private async ensureConnected(name?: string): Promise<Client> {
     const key = name || this.defaultName;
+    // An open connection is no way around signing in.
+    if (this.getConfig(key).keyFromLogin && !signedInRequest.getStore()?.isCurrent()) {
+      throw new ToolError("SSH_AUTHENTICATION_MISSING", "Not signed in, or the server was locked");
+    }
     if (!this.hasUsableConnection(key)) {
       await this.connect(key);
     }
@@ -1956,6 +2007,8 @@ export class SSHConnectionManager {
       };
     }
 
+    if (config.keyFromLogin) return sshConfig;
+
     if (config.agent) {
       sshConfig.agent = config.agent;
       Logger.log(
@@ -2011,6 +2064,8 @@ export class SSHConnectionManager {
   }
 
   private scheduleStatusCollection(key: string): void {
+    // It runs after the request that connected, when the key is gone.
+    if (this.configs[key]?.keyFromLogin) return;
     const existingStatusCollection = this.pendingStatusCollections.get(key);
     if (existingStatusCollection) {
       clearTimeout(existingStatusCollection);
@@ -2507,6 +2562,7 @@ export class SSHConnectionManager {
                       : `Command failed with exit code ${exitCode}`),
                   false,
                   true,
+                  exitCode,
                 ),
               );
               return;
@@ -2581,6 +2637,7 @@ export class SSHConnectionManager {
     client: Client,
     key: string,
     config: SSHConfig,
+    isCurrent: () => boolean = () => true,
   ): Promise<void> {
     const stream = await new Promise<ClientChannel>((resolve, reject) => {
       client.shell(
@@ -2601,6 +2658,7 @@ export class SSHConnectionManager {
       );
     });
 
+    if (!isCurrent()) return;
     this.shellStreams.set(key, stream);
     this.shellReady.set(key, false);
     this.shellQueues.set(key, Promise.resolve());
@@ -2621,10 +2679,11 @@ export class SSHConnectionManager {
         this.getShellReadyTimeoutMs(config),
       );
       await this.configureShellSession(key, stream, config);
+      if (!isCurrent()) return;
       this.shellReady.set(key, true);
       this.attachShellLifecycleListeners(key, stream);
     } catch (error) {
-      this.cleanupShellState(key, true);
+      if (isCurrent()) this.cleanupShellState(key, true);
       throw new ToolError(
         "SSH_CONNECTION_FAILED",
         `Shell transport initialization failed for [${key}]: ${
@@ -2792,9 +2851,14 @@ export class SSHConnectionManager {
     timeout: number,
   ): Promise<string> {
     const key = name || this.defaultName;
-    return this.enqueueShellCommand(key, () =>
-      this.executeShellCommand(key, cmdString, directory, timeout),
-    );
+    const stream = this.shellStreams.get(key);
+    return this.enqueueShellCommand(key, async () => {
+      // A command that waited must not run in a shell that was opened later.
+      if (this.shellStreams.get(key) !== stream) {
+        throw new ToolError("SSH_CONNECTION_FAILED", `Shell for [${key}] closed before the command started`, true);
+      }
+      return this.executeShellCommand(key, cmdString, directory, timeout);
+    });
   }
 
   private enqueueShellCommand<T>(
@@ -2914,6 +2978,7 @@ export class SSHConnectionManager {
                 `Command failed with exit code ${matched.exitCode}`,
               false,
               true,
+              matched.exitCode,
             ),
           );
           return;

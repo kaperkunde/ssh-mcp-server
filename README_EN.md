@@ -71,7 +71,7 @@ The first command opens the SSH connection by default. An initial `disconnected`
 | Use a gateway or Windows host | [Bastion hosts](docs/en/connections.md#bastion-hosts) · [Menu navigation](docs/en/connections.md#menu-navigation) · [Windows quoting and encoding](docs/en/connections.md#windows-hosts) |
 | Manage connections | [Multiple hosts](docs/en/configuration.md) · [Encrypted storage and migration](docs/en/configuration.md#encrypted-store) · [Setup assistant](skills/ssh-mcp-helper/SKILL.md) |
 | Control command execution | [Templates](docs/en/operations.md#command-templates) · [Non-interactive sudo](docs/en/operations.md#non-interactive-sudo) · [Timeouts](docs/en/operations.md#timeouts-and-exit-codes) · [Output limits](docs/en/operations.md#output-limits) |
-| Deploy the server | [Streamable HTTP](docs/en/reference.md#streamable-http) · [Protocol support](docs/en/reference.md#runtime-and-protocol) · [Security checklist](docs/en/reference.md#deployment-checklist) · [CLI options](docs/en/reference.md#cli-options) |
+| Deploy the server | [Streamable HTTP](docs/en/reference.md#streamable-http) · [Login mode](docs/en/reference.md#login-mode) · [Protocol support](docs/en/reference.md#runtime-and-protocol) · [Security checklist](docs/en/reference.md#deployment-checklist) · [CLI options](docs/en/reference.md#cli-options) |
 
 ## Tools
 

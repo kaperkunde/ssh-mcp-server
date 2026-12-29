@@ -1,11 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { Socket } from "node:net";
+import { isIP, type Socket } from "node:net";
 import { McpServer, createMcpHandler, isLegacyRequest, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { HttpListenConfig } from "../models/types.js";
 import { DISCOVERY_META } from "../config/server.js";
 import { Logger } from "../utils/logger.js";
+import { LoginServer, MAX_LOGIN_BODY_BYTES } from "../login/oauth.js";
 
 const JSON_RPC_HEADERS = {
   "Content-Type": "application/json",
@@ -89,6 +90,7 @@ export class McpHttpServer {
   private server?: Server;
   private readonly sockets = new Set<Socket>();
   private closed = false;
+  private readonly login?: LoginServer;
 
   private readonly handler: ReturnType<typeof createMcpHandler>;
   private readonly dispatch: ReturnType<typeof toNodeHandler>;
@@ -96,9 +98,17 @@ export class McpHttpServer {
   constructor(
     private readonly config: HttpListenConfig,
     createMcpServer: () => McpServer,
+    closeConnections: () => void = () => {},
   ) {
+    if (config.login) this.login = new LoginServer(config.login, config.path, closeConnections);
     const onerror = (error: Error) => Logger.log(`MCP HTTP transport error: ${error.message}`, "error");
-    this.handler = createMcpHandler(createMcpServer, { legacy: "reject", responseMode: "json", onerror });
+    this.handler = createMcpHandler(createMcpServer, {
+      legacy: "reject",
+      responseMode: "json",
+      onerror,
+      // An open stream would outlive the sign-in that started it.
+      ...(config.login && { maxSubscriptions: 0 }),
+    });
     this.dispatch = toNodeHandler({
       fetch: async (request) => {
         // 使用同一份已解析的请求体分流，格式错误时交回 SDK 生成协议错误。
@@ -177,6 +187,7 @@ export class McpHttpServer {
       return;
     }
     this.closed = true;
+    this.login?.close();
     await this.handler.close();
     if (!httpServer.listening) {
       return;
@@ -201,6 +212,14 @@ export class McpHttpServer {
     } catch {
       return undefined;
     }
+  }
+
+  // Only the last address was added by our own proxy. A client can send the others itself.
+  private clientIp(req: IncomingMessage): string {
+    const forwarded = this.config.login?.trustProxy
+      ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim() ?? ""
+      : "";
+    return isIP(forwarded) ? forwarded : (req.socket.remoteAddress ?? "").replace(/^::ffff:(?=\d+\.)/i, "");
   }
 
   private authorized(req: IncomingMessage): boolean {
@@ -234,7 +253,10 @@ export class McpHttpServer {
         return;
       }
 
-      if (pathname !== this.config.path) {
+      const login = this.login;
+      const loginPath = login !== undefined && pathname !== this.config.path &&
+        (["/authorize", "/token"].includes(pathname) || pathname.startsWith("/.well-known/oauth-"));
+      if (pathname !== this.config.path && !loginPath) {
         writeJson(res, 404, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "Not found" },
@@ -254,6 +276,15 @@ export class McpHttpServer {
         return;
       }
 
+      if (login && loginPath) {
+        // These have their own origin rules: the form checks it, discovery and tokens are open to any.
+        await toNodeHandler({
+          fetch: async (request) =>
+            await login.handle(request, this.clientIp(req)) ?? new Response("Not found", { status: 404 }),
+        }, { maxRequestBodySize: MAX_LOGIN_BODY_BYTES })(req, res);
+        return;
+      }
+
       if (origin) {
         const source = origin[0]?.toLowerCase();
         // 代理可能终止 TLS，额外的 Host 不自动授权对应的明文 HTTP 来源。
@@ -264,8 +295,14 @@ export class McpHttpServer {
         }
       }
 
-      if (!this.authorized(req)) {
-        res.setHeader("WWW-Authenticate", 'Bearer realm="ssh-mcp-server"');
+      const signedIn = login?.open(req.headers.authorization, this.clientIp(req));
+      if (login && signedIn) {
+        await login.run(signedIn, () => this.dispatch(req, res));
+        return;
+      }
+
+      if (login || !this.authorized(req)) {
+        res.setHeader("WWW-Authenticate", login?.challenge ?? 'Bearer realm="ssh-mcp-server"');
         writeJson(res, 401, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "Unauthorized" },
