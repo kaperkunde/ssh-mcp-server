@@ -1,3 +1,4 @@
+import { LOGIN_OPTIONS, parseLogin } from "../login/config.js";
 import { parseSudo } from "../utils/sudo.js";
 import { parseMenu } from "../utils/shell-menu.js";
 import { parseArgs } from "node:util";
@@ -213,6 +214,7 @@ export class CommandLineParser {
         "http-allowed-hosts": { type: "string" },
         "http-allowed-origins": { type: "string" },
         "http-token": { type: "string" },
+        ...LOGIN_OPTIONS,
       },
       allowPositionals: true,
     });
@@ -557,17 +559,23 @@ export class CommandLineParser {
         throw new Error("Invalid hostKeyFingerprint: expected SSH SHA256 fingerprint");
       }
     }
+    const preConnect = values["pre-connect"] === true;
+    const mcpTransport = this.parseMcpTransport(values["mcp-transport"]);
+    const token = this.parseHttpToken(values["http-token"]);
+    const allowedHosts = this.parseHttpAllowList(values["http-allowed-hosts"], "hosts");
+    const login = parseLogin(values, configMap, { transport: mcpTransport, token, preConnect });
     return {
       configs: configMap,
-      preConnect: values["pre-connect"] === true,
-      mcpTransport: this.parseMcpTransport(values["mcp-transport"]),
+      preConnect,
+      mcpTransport,
       http: {
         host: this.parseHttpHost(values["http-host"]),
         port: this.parseHttpPort(values["http-port"]),
         path: this.parseHttpPath(values["http-path"]),
-        allowedHosts: this.parseHttpAllowList(values["http-allowed-hosts"], "hosts"),
+        allowedHosts: login ? [...(allowedHosts ?? []), new URL(login.publicUrl).host] : allowedHosts,
         allowedOrigins: this.parseHttpAllowList(values["http-allowed-origins"], "origins"),
-        token: this.parseHttpToken(values["http-token"]),
+        token,
+        login,
       },
     };
   }

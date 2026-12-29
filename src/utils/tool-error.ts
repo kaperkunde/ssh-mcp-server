@@ -26,6 +26,7 @@ export class ToolError extends Error {
      * failure of this tool.
      */
     public readonly commandRan: boolean = false,
+    public readonly exitCode?: number,
   ) {
     super(message);
     this.name = "ToolError";

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { toToolError } from "../utils/tool-error.js";
+import { audited } from "../login/audit.js";
 
 /**
  * Register file upload tool
@@ -22,7 +23,8 @@ export function registerUploadTool(server: McpServer): void {
     },
     async ({ localPath, remotePath, connectionName }) => {
       try {
-        const result = await sshManager.upload(localPath, remotePath, connectionName);
+        const result = await audited("upload", connectionName, `${localPath} -> ${remotePath}`,
+          () => sshManager.upload(localPath, remotePath, connectionName));
         return {
           content: [{ type: "text", text: result }],
         };

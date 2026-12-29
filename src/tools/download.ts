@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { toToolError } from "../utils/tool-error.js";
+import { audited } from "../login/audit.js";
 
 /**
  * Register file download tool
@@ -22,7 +23,8 @@ export function registerDownloadTool(server: McpServer): void {
     },
     async ({ remotePath, localPath, connectionName }) => {
       try {
-        const result = await sshManager.download(remotePath, localPath, connectionName);
+        const result = await audited("download", connectionName, `${remotePath} -> ${localPath}`,
+          () => sshManager.download(remotePath, localPath, connectionName));
         return {
           content: [{ type: "text", text: result }],
         };

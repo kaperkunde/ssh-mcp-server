@@ -3,6 +3,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { toToolError } from "../utils/tool-error.js";
+import { audited } from "../login/audit.js";
 
 const connectionName = z
   .string()
@@ -55,7 +56,8 @@ export function registerJobTools(server: McpServer): void {
     },
     async ({ cmdString, directory, connectionName }) => {
       try {
-        const { jobId, message } = await sshManager.jobStart(cmdString, directory, connectionName);
+        const { jobId, message } = await audited("job-start", connectionName, cmdString,
+          () => sshManager.jobStart(cmdString, directory, connectionName));
         return textResult(`${message}\njob_id: ${jobId}\nNext: job-status with this job_id.`);
       } catch (error: unknown) {
         return errorResult(error, "Failed to start job");
@@ -90,7 +92,8 @@ export function registerJobTools(server: McpServer): void {
     },
     async ({ jobId, offset, tailBytes, maxBytes, connectionName }) => {
       try {
-        return textResult(await sshManager.jobStatus(jobId, { offset, tailBytes, maxBytes }, connectionName));
+        return textResult(await audited("job-status", connectionName, jobId,
+          () => sshManager.jobStatus(jobId, { offset, tailBytes, maxBytes }, connectionName)));
       } catch (error: unknown) {
         return errorResult(error, "Failed to read job status");
       }
@@ -108,7 +111,7 @@ export function registerJobTools(server: McpServer): void {
     },
     async ({ jobId, connectionName }) => {
       try {
-        return textResult(await sshManager.jobKill(jobId, connectionName));
+        return textResult(await audited("job-kill", connectionName, jobId, () => sshManager.jobKill(jobId, connectionName)));
       } catch (error: unknown) {
         return errorResult(error, "Failed to kill job");
       }
@@ -126,7 +129,7 @@ export function registerJobTools(server: McpServer): void {
     },
     async ({ limit, connectionName }) => {
       try {
-        return textResult(await sshManager.jobList(limit ?? 20, connectionName));
+        return textResult(await audited("job-list", connectionName, "", () => sshManager.jobList(limit ?? 20, connectionName)));
       } catch (error: unknown) {
         return errorResult(error, "Failed to list jobs");
       }

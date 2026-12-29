@@ -71,7 +71,7 @@ ssh -i ~/.ssh/id_ed25519 ops@server.example.com
 | 连接特殊环境 | [跳板机](docs/zh-CN/connections.md#跳板机与堡垒机) · [自动选择菜单](docs/zh-CN/connections.md#自动选择菜单) · [Windows 引号和乱码](docs/zh-CN/connections.md#windows-远端) |
 | 管理连接 | [多主机配置](docs/zh-CN/configuration.md) · [加密存储与迁移](docs/zh-CN/configuration.md#加密存储) · [配置助手](skills/ssh-mcp-helper/SKILL.md) |
 | 控制命令执行 | [命令模板](docs/zh-CN/operations.md#命令模板) · [非交互式 sudo](docs/zh-CN/operations.md#非交互式-sudo) · [超时](docs/zh-CN/operations.md#超时与退出码) · [输出限制](docs/zh-CN/operations.md#输出限制) |
-| 部署服务 | [HTTP 接入](docs/zh-CN/reference.md#http-接入) · [协议兼容性](docs/zh-CN/reference.md#运行环境与协议) · [安全检查](docs/zh-CN/reference.md#部署检查) · [命令行参数](docs/zh-CN/reference.md#命令行参数) |
+| 部署服务 | [HTTP 接入](docs/zh-CN/reference.md#http-接入) · [登录模式](docs/zh-CN/reference.md#登录模式) · [协议兼容性](docs/zh-CN/reference.md#运行环境与协议) · [安全检查](docs/zh-CN/reference.md#部署检查) · [命令行参数](docs/zh-CN/reference.md#命令行参数) |
 
 ## 工具一览
 

@@ -4,6 +4,7 @@ import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { CommandLineParser } from "../cli/command-line-parser.js";
 import { Logger } from "../utils/logger.js";
 import { registerAllTools } from "../tools/index.js";
+import { registerLockTool } from "../tools/lock.js";
 import { DISCOVERY_META, SERVER_CONFIG } from "../config/server.js";
 import { isLoopbackHost, McpHttpServer } from "./http-server.js";
 import type { ParsedArgs } from "../models/types.js";
@@ -151,7 +152,9 @@ export class SshMcpServer {
     }
 
     if (!isLoopbackHost(parsedArgs.http.host)) {
-      const exposure = parsedArgs.http.token
+      const exposure = parsedArgs.http.login
+        ? "Requests are rejected until someone signs in."
+        : parsedArgs.http.token
         ? "Requests without the bearer token are rejected."
         : "Any client that can reach this port can execute remote SSH commands.";
       Logger.log(
@@ -159,7 +162,7 @@ export class SshMcpServer {
         "info",
       );
     }
-    if (!parsedArgs.http.token) {
+    if (!parsedArgs.http.token && !parsedArgs.http.login) {
       Logger.log(
         "WARNING: HTTP transport has no bearer token. Set --http-token or SSH_MCP_HTTP_TOKEN so other local processes cannot call the endpoint anonymously.",
         "info",
@@ -176,7 +179,11 @@ export class SshMcpServer {
     this.registerShutdownHandlers(parsedArgs.mcpTransport);
 
     if (parsedArgs.mcpTransport === "http") {
-      this.httpServer = new McpHttpServer(parsedArgs.http, () => this.createMcpServer());
+      this.httpServer = new McpHttpServer(parsedArgs.http, () => {
+        const server = this.createMcpServer();
+        if (parsedArgs.http.login) registerLockTool(server);
+        return server;
+      }, () => this.sshManager.closeConnections());
       const endpoint = await this.httpServer.listen();
       Logger.log(`MCP HTTP server listening on ${endpoint}`);
     } else {

@@ -4,6 +4,7 @@ import { SshMcpServer } from "./core/mcp-server.js";
 import { SERVER_CONFIG } from "./config/server.js";
 import { Logger } from "./utils/logger.js";
 import { runConfigCli } from "./cli/config-cli.js";
+import { runKeygen } from "./cli/keygen.js";
 
 const HELP_TEXT = `Usage: ssh-mcp-server [options] [host port username password]
 
@@ -40,13 +41,21 @@ Options:
   --http-allowed-hosts <hosts>    额外允许的 Host（含端口，逗号分隔）
   --http-allowed-origins <urls>   额外允许的 HTTP(S) 来源（逗号分隔）
   --http-token <token>            Bearer token for HTTP; falls back to SSH_MCP_HTTP_TOKEN
+  --encrypted-key-file <path>     Login mode: private key from 'keygen'; falls back to SSH_MCP_ENCRYPTED_KEY
+  --login-url <url>               Login mode: public https address of this server
+  --login-client-id <id>          Login mode: the client ID 'keygen' printed
+  --login-redirect-uris <urls>    Login mode: allowed callbacks (default: Claude's)
+  --login-minutes <n>             Login mode: hard end of a sign-in (default: 60)
+  --login-idle-minutes <n>        Login mode: end after no use (default: 15)
+  --trust-proxy                   Login mode: take the client IP from the proxy's X-Forwarded-For
   --version, -v                   Print package version
   --help                          Print this help message
 
 Commands:
   config <init|add|remove|list|export|import>
                                   Manage the encrypted connection store
-                                  ('ssh-mcp-server config' for details)`;
+                                  ('ssh-mcp-server config' for details)
+  keygen                          Create an SSH key for login mode, encrypted with a passphrase`;
 
 function hasArg(...names: string[]): boolean {
   return process.argv.slice(2).some((arg) => names.includes(arg));
@@ -68,6 +77,11 @@ async function main(): Promise<void> {
 
   if (process.argv[2] === "config") {
     await runConfigCli(process.argv.slice(3));
+    return;
+  }
+
+  if (process.argv[2] === "keygen") {
+    await runKeygen(process.argv.slice(3));
     return;
   }
 
