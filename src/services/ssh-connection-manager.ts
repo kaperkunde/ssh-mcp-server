@@ -585,7 +585,7 @@ export class SSHConnectionManager {
       try {
         const { keyboard, ...sshConfig } = await this.buildClientConfig(key, config);
         if (!isCurrent()) {
-          sshConfig.sock?.destroy();
+          (sshConfig.sock as Duplex | undefined)?.destroy();
           return;
         }
         if (config.keyFromLogin) {
