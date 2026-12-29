@@ -49,9 +49,11 @@ export function parseLogin(
   server: { transport: string; token?: string; preConnect: boolean },
 ): LoginConfig | undefined {
   const file = values["encrypted-key-file"];
-  const encryptedKey = (file ? fs.readFileSync(String(file), "utf8") : process.env.SSH_MCP_ENCRYPTED_KEY ?? "").trim();
+  const configured = file ? fs.readFileSync(String(file), "utf8") : process.env.SSH_MCP_ENCRYPTED_KEY ?? "";
+  const encryptedKey = configured.trim();
   if (!encryptedKey) {
-    if (file || values["login-url"] || values["login-client-id"]) {
+    // A blank value was meant to turn login mode on. Going on without it could leave the server open.
+    if (file || configured || values["login-url"] || values["login-client-id"]) {
       throw new Error("Login mode needs an encrypted private key");
     }
     return undefined;
@@ -63,6 +65,9 @@ export function parseLogin(
   for (const [name, config] of Object.entries(configs)) {
     if (config.privateKey || config.password || config.passphrase || config.agent || config.tryKeyboard || config.forwardAgent) {
       throw new Error(`Connection '${name}' has its own credential. With an encrypted private key, that key must be the only one`);
+    }
+    if (config.sudo) {
+      throw new Error(`Connection '${name}' uses a sudo password, which is readable without signing in. Use a passwordless sudo rule`);
     }
     config.keyFromLogin = true;
   }

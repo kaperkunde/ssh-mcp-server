@@ -9,7 +9,8 @@ function fail(message) {
 }
 
 const env = process.env;
-const loginMode = Boolean(env.SSH_MCP_ENCRYPTED_KEY);
+const loginMode = Boolean(env.SSH_MCP_ENCRYPTED_KEY?.trim());
+if (env.SSH_MCP_ENCRYPTED_KEY && !loginMode) fail("SSH_MCP_ENCRYPTED_KEY is blank");
 if (!loginMode && (env.SSH_MCP_HTTP_TOKEN ?? "").trim().length < 32) {
   fail("SSH_MCP_HTTP_TOKEN is missing or shorter than 32 characters");
 }

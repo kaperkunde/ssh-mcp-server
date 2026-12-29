@@ -88,7 +88,7 @@ The lists are independent and do not support wildcards. Include the scheme, host
 
 With login mode the server never has a usable SSH key of its own. The key is stored encrypted, and only a person who signs in with the passphrase can unlock it, for a limited time. It works with clients that support OAuth and a client ID you enter yourself, such as Claude's custom connectors.
 
-1. Run `ssh-mcp-server keygen` in a terminal. It asks for a passphrase and prints the encrypted key, the public key and a client ID. Choose a strong passphrase.
+1. Run `ssh-mcp-server keygen` in a terminal. It asks for a passphrase and prints the encrypted key, the public key and a client ID. Choose a strong passphrase: someone who steals the encrypted key can guess it offline, as often as they like.
 2. Add the public key to `authorized_keys` on the host.
 3. Start the server behind an HTTPS reverse proxy, with a connection that has no credential of its own:
 
@@ -106,14 +106,16 @@ ssh-mcp-server --mcp-transport http --config-file ssh-config.json \
 | `--login-client-id` | At least 20 characters. Someone who does not know it never sees the passphrase form |
 | `--login-redirect-uris` | Exact callback addresses, comma-separated (default: Claude's) |
 | `--login-minutes` | Hard end of a sign-in (default: 60) |
-| `--login-idle-minutes` | End after this long without a request (default: 15) |
+| `--login-idle-minutes` | End after this long without a request or running tool call (default: 15) |
 | `--trust-proxy` | Take the client IP from the last `X-Forwarded-For` entry. Only behind a proxy that sets it |
 
-The server does not start if an HTTP token, a password, a private key or an agent is configured as well.
+The server does not start if an HTTP token, a password, a private key, an agent or a sudo password is configured as well.
 
-**What happens to the key.** Signing in decrypts it. In between requests it is held in memory only, encrypted under the access token, of which the server keeps just a hash. Each request decrypts it and wipes it afterwards. SSH connections stay open between requests, but only a request with the current token can use them. The `lock` tool, the idle limit, the hard limit, a new sign-in and a restart each drop the key and close all connections, including one that is running a command. There is no refresh token. Background jobs keep running on the host; reading or stopping them needs a new sign-in.
+**What happens to the key.** Signing in decrypts it. In between requests it is held in memory only, encrypted under the access token, of which the server keeps just a hash. It is decrypted only to open an SSH connection. SSH connections stay open between requests, but only a request with the current token can use them. The `lock` tool, the idle limit, the hard limit, a new sign-in and a restart each drop the key and close all connections, including one that is running a command. There is no refresh token. Background jobs keep running on the host; reading or stopping them needs a new sign-in.
 
-**Wrong passphrases.** From the third failure a client waits 10 seconds, then twice as long each time, up to 15 minutes. After 10 failures in a minute from anywhere, every attempt takes 5 seconds longer. A client that has not failed is never refused for the failures of others.
+**Wrong passphrases.** From the third failure a client waits 10 seconds, then twice as long each time, up to 15 minutes. After 10 failures in a minute from anywhere, every attempt takes 5 seconds longer. A client that has not failed does not wait for the failures of others.
+
+Attempts are handled one at a time, with room for six to wait. Someone who knows the client ID and has several addresses can fill that queue, so the page keeps asking you to try again. The random client ID is what prevents this, so do not share it.
 
 **Audit log.** Each sign-in attempt, lock and tool call on a host is one `AUDIT` line in the log, with the client IP, host, command and exit code. Passphrases, tokens and keys are not logged, but commands are logged as sent. A secret typed into a command ends up in the log.
 

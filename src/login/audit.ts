@@ -27,7 +27,7 @@ export async function audited<T>(
   const log = (result: { exitCode?: number; error?: string }) =>
     Logger.log(`AUDIT ${JSON.stringify({ event: "command", clientIp, host: hostOf(connectionName), tool, command, ...result })}`);
   try {
-    const value = await run();
+    const value = await request.hold(run);
     log(tool === "execute-command" ? { exitCode: 0 } : {});
     return value;
   } catch (error) {

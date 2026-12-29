@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,8 @@ import { generateLoginKey } from '../build/cli/keygen.js';
 import { CommandLineParser } from '../build/cli/command-line-parser.js';
 import { decryptPrivateKey, encryptPrivateKey } from '../build/login/crypto.js';
 import { clientKey, SignInLimiter } from '../build/login/limiter.js';
-import { LoginSession } from '../build/login/session.js';
+import { LoginSession, signedInRequest } from '../build/login/session.js';
+import { SSHConnectionManager } from '../build/services/ssh-connection-manager.js';
 
 const { Server, utils } = createRequire(import.meta.url)('ssh2');
 const entrypoint = path.resolve('build/index.js');
@@ -85,22 +87,37 @@ describe('login session', () => {
     session.lock('test');
   });
 
-  it('wipes the key after each request and when locked during one', async () => {
+  it('gives the key only while the session lasts, also halfway through a request', () => {
     let closed = 0;
     const session = new LoginSession(60_000, 60_000, () => closed++);
     const token = signIn(session);
     assert.equal(session.open('wrong', '192.0.2.1'), undefined);
     const request = session.open(token, '192.0.2.1');
-    const key = request.privateKey;
-    await session.run(request, async () => assert.equal(key.toString(), 'key'));
-    assert.deepEqual(key, Buffer.alloc(3));
-    const second = session.open(token, '192.0.2.1');
-    await session.run(second, async () => {
-      second.lock();
-      assert.equal(second.privateKey, undefined);
-    });
+    assert.equal(request.readKey().toString(), 'key');
+    request.lock();
+    assert.equal(request.isCurrent(), false);
+    assert.equal(request.readKey(), undefined);
     assert.equal(closed, 1);
     assert.equal(session.open(token, '192.0.2.1'), undefined);
+    // An old request cannot lock the session of a later sign-in.
+    const next = session.open(signIn(session), '192.0.2.1');
+    request.lock();
+    assert.equal(next.isCurrent(), true);
+    session.lock('test');
+  });
+
+  it('drops a code after its lifetime, for another redirect address, and on every lock', async () => {
+    const session = new LoginSession(60_000, 60_000, () => {}, 50);
+    const create = () => session.createCode(Buffer.from('key'), s256('verifier'), CALLBACK);
+    const expired = create();
+    await sleep(120);
+    assert.equal(session.redeemCode(expired, 'verifier'), undefined);
+    const misdirected = create();
+    assert.equal(session.redeemCode(misdirected, 'verifier', 'https://evil.example/'), undefined);
+    assert.equal(session.redeemCode(misdirected, 'verifier', CALLBACK), undefined);
+    const locked = create();
+    session.lock('test');
+    assert.equal(session.redeemCode(locked, 'verifier'), undefined);
   });
 
   it('a new sign-in ends the one before', () => {
@@ -119,9 +136,18 @@ describe('login session', () => {
     const hard = new LoginSession(100, 60_000, () => closed++);
     const request = hard.open(signIn(hard), '192.0.2.1');
     // The session's own timers do not keep the process alive; this one does.
-    await hard.run(request, () => sleep(400));
+    await request.hold(() => sleep(400));
     assert.equal(closed, 2);
-    assert.equal(request.privateKey, undefined);
+    assert.equal(request.isCurrent(), false);
+  });
+
+  it('only work on a host puts off the idle limit, not an open request', async () => {
+    const session = new LoginSession(60_000, 100, () => {});
+    const request = session.open(signIn(session), '192.0.2.1');
+    await request.hold(() => sleep(300));
+    assert.equal(request.isCurrent(), true);
+    await signedInRequest.run(request, () => sleep(300));
+    assert.equal(request.isCurrent(), false);
   });
 });
 
@@ -155,12 +181,122 @@ describe('login mode configuration', () => {
     for (const extra of [{ privateKey: '/key' }, { password: 'x' }, { passphrase: 'x' }, { agent: '/sock' }, { tryKeyboard: true }]) {
       assert.throws(() => parse(...ssh(extra), ...http, ...login), /own credential/);
     }
+    const sudo = { passwordEnv: 'SSH_MCP_SUDO_PASSWORD', commands: ['sudo /usr/bin/true'] };
+    assert.throws(() => parse(...ssh({ sudo }), ...http, ...login), /sudo password/);
     assert.throws(() => parse(...ssh(), ...http, ...login, '--http-token', 'x'), /Remove the HTTP token/);
     assert.throws(() => parse(...ssh(), ...http, ...login, '--pre-connect'), /pre-connect/);
     assert.throws(() => parse(...ssh(), ...login), /transport http/);
     assert.throws(() => parse(...ssh(), ...http, '--login-url', 'http://mcp.example.com'), /login-url/);
     assert.throws(() => parse(...ssh(), ...http, ...login.slice(0, 2), '--login-client-id', 'short'), /login-client-id/);
     assert.throws(() => parse(...ssh(), ...http, ...login, '--login-minutes', '0'), /login-minutes/);
+  });
+});
+
+it('a blank encrypted key does not start an open server', () => {
+  const env = { ...process.env, SSH_MCP_ENCRYPTED_KEY: ' \n' };
+  delete env.SSH_MCP_HTTP_TOKEN;
+  const ssh = JSON.stringify({ name: 'a', host: 'localhost', port: 22, username: 'test' });
+  const result = spawnSync(process.execPath, [entrypoint, '--mcp-transport', 'http', '--http-port', '0', '--ssh', ssh],
+    { env, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /needs an encrypted private key/);
+});
+
+describe('closing connections', () => {
+  it('locking stops a connection in the middle of signing in, without touching the next one', async () => {
+    const { private: privateKey } = utils.generateKeyPairSync('ed25519');
+    const hostKey = utils.generateKeyPairSync('ed25519').private;
+    const waiting = [];
+    const commands = [];
+    const clients = new Set();
+    let hold = true;
+    const server = new Server({ hostKeys: [hostKey] }, (client) => {
+      clients.add(client);
+      client.on('error', () => {});
+      client.on('close', () => clients.delete(client));
+      client.on('authentication', (ctx) => {
+        if (ctx.method !== 'publickey') return ctx.reject(['publickey']);
+        if (hold) waiting.push(ctx);
+        else ctx.accept();
+      });
+      client.on('session', (accept) => {
+        const session = accept();
+        session.on('pty', (acceptPty) => acceptPty?.());
+        session.on('exec', (acceptExec, _reject, info) => {
+          commands.push(info.command);
+          const stream = acceptExec();
+          stream.exit(0);
+          stream.end();
+        });
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const manager = SSHConnectionManager.getInstance();
+    const request = () => {
+      const state = { current: true };
+      return Object.assign(state, {
+        isCurrent: () => state.current,
+        readKey: () => state.current ? Buffer.from(privateKey) : undefined,
+      });
+    };
+    try {
+      manager.setConfig({
+        default: {
+          host: '127.0.0.1', port: server.address().port, username: 'test', keyFromLogin: true,
+          hostKeyFingerprint: 'SHA256:' + createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH())
+            .digest('base64').replace(/=+$/, ''),
+        },
+      });
+      await assert.rejects(manager.executeCommand('outside'), /Not signed in/);
+
+      const first = request();
+      const stopped = assert.rejects(signedInRequest.run(first, () => manager.executeCommand('old')), /closed while connecting/);
+      while (waiting.length === 0) await sleep(10);
+      first.current = false;
+      manager.closeConnections();
+      await stopped;
+
+      hold = false;
+      const second = request();
+      await signedInRequest.run(second, () => manager.executeCommand('new'));
+      for (const ctx of waiting) ctx.accept();
+      await sleep(200);
+      await signedInRequest.run(second, () => manager.executeCommand('new again'));
+      assert.deepEqual(commands, ['new', 'new again']);
+      assert.equal(clients.size, 1);
+      await assert.rejects(signedInRequest.run(first, () => manager.executeCommand('old')), /Not signed in/);
+      manager.closeConnections();
+      for (let i = 0; i < 50 && clients.size > 0; i++) await sleep(20);
+      assert.equal(clients.size, 0);
+    } finally {
+      manager.disconnect();
+      for (const client of clients) client.end();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('a queued shell command does not run in a shell opened later', async () => {
+    const manager = SSHConnectionManager.getInstance();
+    const shell = () => Object.assign(new EventEmitter(), { written: [], write(text) { this.written.push(text); }, close() {} });
+    manager.setConfig({ a: { host: 'localhost', port: 22, username: 'test', transportMode: 'shell' } });
+    const open = (stream) => {
+      manager.shellStreams.set('a', stream);
+      manager.shellReady.set('a', true);
+      manager.shellBuffers.set('a', '');
+    };
+    const before = shell();
+    open(before);
+    const running = assert.rejects(manager.runShellCommand('one', undefined, 'a', 5000), /closed/);
+    const queued = assert.rejects(manager.runShellCommand('two', undefined, 'a', 5000), /closed before the command started/);
+    await sleep(10);
+    assert.equal(before.written.length, 1);
+    manager.closeConnections();
+    const later = shell();
+    open(later);
+    before.emit('close');
+    await Promise.all([running, queued]);
+    assert.deepEqual(later.written, []);
+    manager.disconnect();
   });
 });
 
@@ -255,10 +391,10 @@ describe('login mode over HTTP and SSH', () => {
       body: new URLSearchParams({ csrf, passphrase }),
     });
   };
-  const redeem = (code) => fetch(`${base}/token`, {
+  const redeem = (code, redirectUri = CALLBACK) => fetch(`${base}/token`, {
     method: 'POST',
     body: new URLSearchParams({
-      grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: CALLBACK,
+      grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: redirectUri,
     }),
   });
   const mcp = (body, authorization) => fetch(`${base}/mcp`, {
@@ -332,6 +468,25 @@ describe('login mode over HTTP and SSH', () => {
     assert.ok(Number(limited.headers.get('retry-after')) > 0);
   });
 
+  it('refuses a large body before reading it all, with or without a length', async () => {
+    const large = `passphrase=${'x'.repeat(5000)}`;
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', origin: base };
+    for (const target of [authorizeUrl(), `${base}/token`]) {
+      assert.equal((await fetch(target, { method: 'POST', headers, body: large })).status, 413);
+      const chunked = new Blob([large]).stream();
+      assert.equal((await fetch(target, { method: 'POST', headers, body: chunked, duplex: 'half' })).status, 413);
+    }
+  });
+
+  it('refuses a code for another redirect address', async () => {
+    const response = await submit(PASSPHRASE);
+    const code = new URL(response.headers.get('location')).searchParams.get('code');
+    const wrong = await redeem(code, 'https://evil.example/');
+    assert.equal(wrong.status, 400);
+    assert.deepEqual(await wrong.json(), { error: 'invalid_grant' });
+    assert.equal((await redeem(code)).status, 400);
+  });
+
   it('runs commands after signing in, and audits them', async () => {
     const { target, tokens } = await signIn();
     assert.equal(target.origin + target.pathname, CALLBACK);
@@ -355,26 +510,36 @@ describe('login mode over HTTP and SSH', () => {
     ]);
   });
 
-  it('works for clients of the 2026-07-28 protocol too', async () => {
-    const response = await fetch(`${base}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`,
-        'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'execute-command',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: {
-          name: 'execute-command', arguments: { cmdString: 'modern' },
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-            'io.modelcontextprotocol/clientCapabilities': {},
-            'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
-          },
+  const modern = (method, params, headers = {}) => fetch(`${base}/mcp`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(10_000),
+    headers: {
+      'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`,
+      'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': method, ...headers,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method,
+      params: {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+          'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
         },
-      }),
-    });
+      },
+    }),
+  });
+
+  it('works for clients of the 2026-07-28 protocol too', async () => {
+    const response = await modern('tools/call', { name: 'execute-command', arguments: { cmdString: 'modern' } },
+      { 'Mcp-Name': 'execute-command' });
     assert.match(await response.text(), /ran modern/);
+  });
+
+  it('does not keep a stream open for subscriptions', async () => {
+    const response = await modern('subscriptions/listen', { notifications: { toolsListChanged: true } });
+    // Reading to the end would time out if the stream stayed open.
+    assert.match(await response.text(), /Subscription limit/i);
   });
 
   it('lock closes running work and connections, and needs a new sign-in', async () => {

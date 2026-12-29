@@ -5,10 +5,15 @@ import { unwrapKey, wrapKey } from "./crypto.js";
 
 const CODE_LIFETIME_MS = 60_000;
 
-/** What one signed-in request may use. The key is wiped when the request ends or the server locks. */
+/** What one signed-in request may use, for as long as its session lasts. */
 export interface SignedInRequest {
   clientIp: string;
-  privateKey?: Buffer;
+  /** False once the server locked or someone signed in again, also halfway through a request. */
+  isCurrent: () => boolean;
+  /** Decrypts the key for a new SSH connection. The caller wipes the buffer. */
+  readKey: () => Buffer | undefined;
+  /** Keeps the session from going idle while work runs on a host. */
+  hold: <T>(work: () => Promise<T>) => Promise<T>;
   lock: () => void;
 }
 
@@ -38,11 +43,6 @@ function randomToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-function wipe(request: SignedInRequest): void {
-  request.privateKey?.fill(0);
-  request.privateKey = undefined;
-}
-
 /**
  * Holds the private key of the one signed-in session, encrypted under its access token.
  * A new sign-in replaces the session before it.
@@ -51,20 +51,21 @@ export class LoginSession {
   private grant?: Grant;
   private session?: Session;
   private timer?: NodeJS.Timeout;
-  private readonly active = new Set<SignedInRequest>();
+  private working = 0;
 
   constructor(
     private readonly lifetimeMs: number,
     private readonly idleMs: number,
     /** Closes every SSH connection. */
     private readonly onLock: () => void,
+    private readonly codeLifetimeMs = CODE_LIFETIME_MS,
   ) {}
 
   /** Trades the decrypted key for a single-use authorization code. */
   createCode(privateKey: Buffer, challenge: string, redirectUri: string): string {
     this.dropGrant();
     const code = randomToken();
-    const timer = setTimeout(() => this.dropGrant(), CODE_LIFETIME_MS);
+    const timer = setTimeout(() => this.dropGrant(), this.codeLifetimeMs);
     timer.unref();
     this.grant = { codeHash: sha256(code), challenge, redirectUri, wrappedKey: wrapKey(privateKey, code), timer };
     privateKey.fill(0);
@@ -99,32 +100,45 @@ export class LoginSession {
     this.check();
     const session = this.session;
     if (!session || !timingSafeEqual(sha256(token), session.tokenHash)) return undefined;
-    const privateKey = unwrapKey(session.wrappedKey, token);
-    return privateKey && { clientIp, privateKey, lock: () => this.lock("the lock tool") };
-  }
-
-  async run<T>(request: SignedInRequest, work: () => Promise<T>): Promise<T> {
-    const session = this.session;
-    this.active.add(request);
-    try {
-      return await signedInRequest.run(request, work);
-    } finally {
-      this.active.delete(request);
-      wipe(request);
-      if (session && session === this.session) {
-        session.idleAt = Date.now() + this.idleMs;
-        this.arm();
-      }
-    }
+    this.touch(session);
+    const isCurrent = () => session === this.session;
+    return {
+      clientIp,
+      isCurrent,
+      readKey: () => isCurrent() ? unwrapKey(session.wrappedKey, token) : undefined,
+      hold: (work) => this.hold(session, work),
+      lock: () => { if (isCurrent()) this.lock("the lock tool"); },
+    };
   }
 
   lock(reason: string): void {
     clearTimeout(this.timer);
+    this.dropGrant();
     if (!this.session) return;
     this.session = undefined;
-    for (const request of this.active) wipe(request);
+    this.working = 0;
     this.onLock();
     Logger.log(`AUDIT ${JSON.stringify({ event: "locked", reason })}`);
+  }
+
+  // Only work on a host counts as use. An open stream or a slow request does not.
+  private async hold<T>(session: Session, work: () => Promise<T>): Promise<T> {
+    if (session !== this.session) return work();
+    this.working++;
+    this.arm();
+    try {
+      return await work();
+    } finally {
+      if (session === this.session) {
+        this.working--;
+        this.touch(session);
+      }
+    }
+  }
+
+  private touch(session: Session): void {
+    session.idleAt = Date.now() + this.idleMs;
+    this.arm();
   }
 
   private dropGrant(): void {
@@ -132,19 +146,19 @@ export class LoginSession {
     this.grant = undefined;
   }
 
-  // A running request keeps the session from going idle, never from expiring.
+  // Running work keeps the session from going idle, never from expiring.
   private check(): void {
     if (!this.session) return;
     const now = Date.now();
     if (now >= this.session.expiresAt) this.lock("the session expired");
-    else if (this.active.size === 0 && now >= this.session.idleAt) this.lock("no use");
+    else if (this.working === 0 && now >= this.session.idleAt) this.lock("no use");
   }
 
   private arm(): void {
     clearTimeout(this.timer);
     if (!this.session) return;
     const { expiresAt, idleAt } = this.session;
-    const next = this.active.size > 0 ? expiresAt : Math.min(expiresAt, idleAt);
+    const next = this.working > 0 ? expiresAt : Math.min(expiresAt, idleAt);
     this.timer = setTimeout(() => {
       this.check();
       this.arm();

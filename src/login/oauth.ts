@@ -5,10 +5,12 @@ import { Logger } from "../utils/logger.js";
 import type { LoginConfig } from "./config.js";
 import { decryptPrivateKey } from "./crypto.js";
 import { clientKey, SignInLimiter } from "./limiter.js";
-import { LoginSession, type SignedInRequest } from "./session.js";
+import { LoginSession, signedInRequest, type SignedInRequest } from "./session.js";
 
-const MAX_BODY_BYTES = 4096;
-const MAX_WAITING = 5;
+/** Applied before a body is read into memory. */
+export const MAX_LOGIN_BODY_BYTES = 4096;
+const MAX_WAITING = 6;
+const MAX_WAITING_AFTER_FAILURES = 3;
 const CSRF_COOKIE = "__Host-ssh-mcp-login";
 const STYLE = "body{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:10vh auto;padding:0 1rem}" +
   "input,button{font:inherit;width:100%;box-sizing:border-box;padding:.6rem;margin:.5rem 0}[role=alert]{color:#b00020}";
@@ -45,9 +47,8 @@ function refuse(status: number, message: string, headers: Record<string, string>
 }
 
 async function readForm(request: Request): Promise<URLSearchParams | undefined> {
-  const length = Number(request.headers.get("content-length") ?? Number.NaN);
   const type = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (type !== "application/x-www-form-urlencoded" || !(length <= MAX_BODY_BYTES)) return undefined;
+  if (type !== "application/x-www-form-urlencoded") return undefined;
   return new URLSearchParams(await request.text());
 }
 
@@ -84,7 +85,7 @@ export class LoginServer {
   }
 
   run<T>(request: SignedInRequest, work: () => Promise<T>): Promise<T> {
-    return this.session.run(request, work);
+    return signedInRequest.run(request, work);
   }
 
   close(): void {
@@ -166,8 +167,10 @@ export class LoginServer {
     const wait = this.limiter.waitFor(clientIp);
     if (wait > 0) return wait;
     // One attempt at a time per client, and one derivation at a time overall: each takes 128 MiB.
+    // Clients that failed before get only part of the queue. Enough new clients can still fill it.
     const client = clientKey(clientIp);
-    if (this.waiting.has(client) || this.waiting.size >= MAX_WAITING) return 5000;
+    const places = this.limiter.hasFailed(clientIp) ? MAX_WAITING_AFTER_FAILURES : MAX_WAITING;
+    if (this.waiting.has(client) || this.waiting.size >= places) return 5000;
     this.waiting.add(client);
     const attempt = this.queue.then(async () => {
       await sleep(this.limiter.delay());

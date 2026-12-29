@@ -24,8 +24,7 @@ export function clientKey(ip: string): string {
 
 /**
  * Slows down guessing. A client that keeps failing waits longer each time. Many failures from
- * everywhere add a delay to every attempt, but never refuse a client that has not failed itself,
- * so failures elsewhere cannot lock the owner out.
+ * everywhere add a delay to every attempt, but do not refuse a client that has not failed itself.
  */
 export class SignInLimiter {
   private readonly clients = new Map<string, { failures: number; until: number; seen: number }>();
@@ -36,6 +35,10 @@ export class SignInLimiter {
   /** Milliseconds this client still has to wait; 0 when it may try. */
   waitFor(ip: string): number {
     return Math.max(0, (this.clients.get(clientKey(ip))?.until ?? 0) - this.now());
+  }
+
+  hasFailed(ip: string): boolean {
+    return this.clients.has(clientKey(ip));
   }
 
   /** Extra delay before any attempt is handled. */

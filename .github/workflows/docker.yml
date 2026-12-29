@@ -39,6 +39,31 @@ jobs:
           test "$(call)" = 401
           test "$(call -H 'Authorization: Bearer wrong')" = 401
           test "$(call -H "Authorization: Bearer $token")" = 200
+      - name: Login mode refuses a blank key and a second key
+        run: |
+          token=$(openssl rand -hex 32)
+          if docker run --rm -e SSH_MCP_ENCRYPTED_KEY=' ' ssh-mcp-server:test; then exit 1; fi
+          if docker run --rm -e SSH_MCP_ENCRYPTED_KEY=' ' -e SSH_MCP_HTTP_TOKEN="$token" ssh-mcp-server:test; then exit 1; fi
+          if docker run --rm -e SSH_MCP_ENCRYPTED_KEY=x -e SSH_MCP_PRIVATE_KEY_BASE64=eA== ssh-mcp-server:test; then exit 1; fi
+      - name: Login mode signs in with 384 MB of memory
+        run: |
+          docker run --rm ssh-mcp-server:test node -e \
+            "import('/app/build/cli/keygen.js').then(async (m) => console.log(JSON.stringify(await m.generateLoginKey('ci passphrase'))))" > key.json
+          client=$(jq -r .clientId key.json)
+          docker run -d --name login --memory 384m --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:3001:3000 -e SSH_MCP_ENCRYPTED_KEY="$(jq -r .encryptedKey key.json)" \
+            -e SSH_MCP_LOGIN_URL=https://mcp.example.com -e SSH_MCP_LOGIN_CLIENT_ID="$client" \
+            -e SSH_MCP_CONFIG_JSON='{"default":{"host":"192.0.2.10","port":22,"username":"rescue","allowedLocalPaths":[]}}' \
+            ssh-mcp-server:test
+          for _ in $(seq 30); do docker exec login node /app/healthcheck.mjs && break; sleep 1; done
+          docker exec login node /app/healthcheck.mjs || { docker logs login; exit 1; }
+          base=http://127.0.0.1:3001
+          curl -sf -H 'Host: mcp.example.com' "$base/.well-known/oauth-protected-resource/mcp" | jq -e '.resource == "https://mcp.example.com/mcp"'
+          url="$base/authorize?response_type=code&client_id=$client&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=$(printf 'a%.0s' $(seq 43))&code_challenge_method=S256"
+          csrf=$(curl -sf -H 'Host: mcp.example.com' "$url" | grep -o 'name="csrf" value="[^"]*"' | cut -d'"' -f4)
+          status=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: mcp.example.com' -H 'Origin: https://mcp.example.com' \
+            -H "Cookie: __Host-ssh-mcp-login=$csrf" --data-urlencode "csrf=$csrf" --data-urlencode 'passphrase=ci passphrase' "$url")
+          test "$status" = 303 || { docker logs login; exit 1; }
 
   publish:
     needs: test

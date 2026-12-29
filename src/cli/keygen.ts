@@ -32,7 +32,7 @@ export async function runKeygen(args: string[]): Promise<void> {
     return answer;
   };
   try {
-    console.error("Choose a strong passphrase: it is all that protects the key if someone copies the encrypted file.");
+    console.error("Choose a strong passphrase. Someone who steals the encrypted key can guess it offline, as often as they like.");
     const passphrase = await ask("Passphrase (not shown): ");
     if (normalizePassphrase(await ask("Again: ")) !== normalizePassphrase(passphrase)) throw new Error("The passphrases differ");
     const { encryptedKey, publicKey, clientId } = await generateLoginKey(passphrase);

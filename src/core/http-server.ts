@@ -6,7 +6,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { HttpListenConfig } from "../models/types.js";
 import { DISCOVERY_META } from "../config/server.js";
 import { Logger } from "../utils/logger.js";
-import { LoginServer } from "../login/oauth.js";
+import { LoginServer, MAX_LOGIN_BODY_BYTES } from "../login/oauth.js";
 
 const JSON_RPC_HEADERS = {
   "Content-Type": "application/json",
@@ -102,7 +102,13 @@ export class McpHttpServer {
   ) {
     if (config.login) this.login = new LoginServer(config.login, config.path, closeConnections);
     const onerror = (error: Error) => Logger.log(`MCP HTTP transport error: ${error.message}`, "error");
-    this.handler = createMcpHandler(createMcpServer, { legacy: "reject", responseMode: "json", onerror });
+    this.handler = createMcpHandler(createMcpServer, {
+      legacy: "reject",
+      responseMode: "json",
+      onerror,
+      // An open stream would outlive the sign-in that started it.
+      ...(config.login && { maxSubscriptions: 0 }),
+    });
     this.dispatch = toNodeHandler({
       fetch: async (request) => {
         // 使用同一份已解析的请求体分流，格式错误时交回 SDK 生成协议错误。
@@ -275,7 +281,7 @@ export class McpHttpServer {
         await toNodeHandler({
           fetch: async (request) =>
             await login.handle(request, this.clientIp(req)) ?? new Response("Not found", { status: 404 }),
-        })(req, res);
+        }, { maxRequestBodySize: MAX_LOGIN_BODY_BYTES })(req, res);
         return;
       }
 

@@ -7,9 +7,10 @@ import { signedInRequest } from "./session.js";
  * option for as long as the connection is open; an agent can forget the key after authentication.
  */
 export function createKeyAgent(ssh2: typeof import("ssh2")) {
-  const privateKey = signedInRequest.getStore()?.privateKey;
+  const privateKey = signedInRequest.getStore()?.readKey();
   if (!privateKey) throw new ToolError("SSH_AUTHENTICATION_MISSING", "Not signed in, or the server was locked");
   const parsed = ssh2.utils.parseKey(privateKey);
+  privateKey.fill(0);
   if (parsed instanceof Error) {
     throw new ToolError("SSH_AUTHENTICATION_MISSING", "The decrypted private key is not usable");
   }
