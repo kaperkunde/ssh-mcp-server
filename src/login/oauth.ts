@@ -97,6 +97,7 @@ export class LoginServer {
     const url = new URL(request.url);
     if (url.pathname === "/authorize") return this.authorize(request, url, clientIp);
     if (url.pathname === "/token") return this.token(request);
+    if (url.pathname === "/unlock") return this.config.manualToken ? this.manualUnlock(request, url, clientIp) : undefined;
     return oauthMetadataResponse(request, {
       resourceServerUrl: this.resource,
       oauthMetadata: {
@@ -139,14 +140,10 @@ export class LoginServer {
     if (typeof parsed === "string") return refuse(400, parsed);
     if (request.method === "GET") return this.page(url, parsed);
 
-    const form = await readForm(request);
-    const cookie = request.headers.get("cookie")?.split(/; */)
-      .find((entry) => entry.startsWith(`${CSRF_COOKIE}=`))?.slice(CSRF_COOKIE.length + 1);
-    if (!form || !cookie || !same(cookie, form.get("csrf") ?? "") || request.headers.get("origin") !== this.issuer) {
-      return refuse(403, "This form did not come from the sign-in page. Start again from the app.");
-    }
+    const passphrase = await this.verifiedPassphrase(request);
+    if (passphrase === undefined) return refuse(403, "This form did not come from the sign-in page. Start again from the app.");
 
-    const result = await this.signIn(form.get("passphrase") ?? "", clientIp);
+    const result = await this.signIn(passphrase, clientIp);
     if (typeof result === "number") {
       const seconds = Math.ceil(result / 1000);
       return this.page(url, parsed, `Too many attempts. Try again in ${seconds} seconds.`, 429, {
@@ -160,6 +157,43 @@ export class LoginServer {
     if (parsed.state !== null) target.searchParams.set("state", parsed.state);
     target.searchParams.set("iss", this.issuer);
     return new Response(null, { status: 303, headers: { Location: target.href, "Cache-Control": "no-store" } });
+  }
+
+  // Both login methods use the same origin, CSRF, passphrase and rate-limit checks.
+  private async verifiedPassphrase(request: Request): Promise<string | undefined> {
+    const form = await readForm(request);
+    const cookie = request.headers.get("cookie")?.split(/; */)
+      .find((entry) => entry.startsWith(`${CSRF_COOKIE}=`))?.slice(CSRF_COOKIE.length + 1);
+    if (!form || !cookie || !same(cookie, form.get("csrf") ?? "") || request.headers.get("origin") !== this.issuer) {
+      return undefined;
+    }
+    return form.get("passphrase") ?? "";
+  }
+
+  /** Header-only clients cannot do OAuth. An owner may explicitly enable this browser-only fallback. */
+  private async manualUnlock(request: Request, url: URL, clientIp: string): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "POST") {
+      return refuse(405, "Method not allowed", { Allow: "GET, POST" });
+    }
+    if ([...url.searchParams.keys()].length !== 1 || !same(url.searchParams.get("client_id") ?? "", this.config.clientId)) {
+      return refuse(400, "Unknown client");
+    }
+    if (request.method === "GET") return this.page(url, undefined);
+    const passphrase = await this.verifiedPassphrase(request);
+    if (passphrase === undefined) return refuse(403, "This form did not come from the sign-in page. Start again from the app.");
+    const result = await this.signIn(passphrase, clientIp);
+    if (typeof result === "number") {
+      const seconds = Math.ceil(result / 1000);
+      return this.page(url, undefined, `Too many attempts. Try again in ${seconds} seconds.`, 429, { "Retry-After": String(seconds) });
+    }
+    if (!result) return this.page(url, undefined, "That passphrase is not right.", 401);
+    const { accessToken, expiresIn } = this.session.start(result);
+    // Never put this token in a URL, a log, a cookie, or persistent server storage.
+    const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SSH access unlocked</title><style>${STYLE}</style></head><body><main>
+<h1>SSH access unlocked</h1><p>In your MCP client, set the Authorization header to this value. It expires in at most ${expiresIn} seconds, or earlier on idle, lock, restart or another sign-in. Never share it in chat.</p>
+<label>Authorization value <input type="text" readonly autocomplete="off" spellcheck="false" value="Bearer ${escapeHtml(accessToken)}"></label>
+<p>Close this browser tab after copying the value.</p></main></body></html>`;
+    return new Response(body, { status: 200, headers: { ...PAGE_HEADERS, "Referrer-Policy": "no-referrer" } });
   }
 
   /** The key, undefined for a wrong passphrase, or how long to wait in milliseconds. */
@@ -190,17 +224,17 @@ export class LoginServer {
 
   private page(
     url: URL,
-    request: AuthorizationRequest,
+    request: AuthorizationRequest | undefined,
     problem = "",
     status = 200,
     headers: Record<string, string> = {},
   ): Response {
     const csrf = randomBytes(32).toString("base64url");
-    const destination = escapeHtml(new URL(request.redirectUri).host);
+    const destination = request ? escapeHtml(new URL(request.redirectUri).host) : undefined;
     const minutes = Math.max(1, Math.round(this.config.lifetimeMs / 60_000));
     const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Unlock SSH access</title><style>${STYLE}</style></head><body><main>
 <h1>Unlock SSH access</h1>
-<p>The app at <strong>${destination}</strong> asks to run commands over SSH, for at most ${minutes} minutes.</p>
+${request ? `<p>The app at <strong>${destination}</strong> asks to run commands over SSH, for at most ${minutes} minutes.</p>` : `<p>Unlock a temporary Authorization header for your MCP client, for at most ${minutes} minutes.</p>`}
 <p>Continue only if you just started this yourself. Otherwise close this page.</p>
 ${problem ? `<p role="alert">${escapeHtml(problem)}</p>` : ""}
 <form method="post" action="${escapeHtml(url.pathname + url.search)}">

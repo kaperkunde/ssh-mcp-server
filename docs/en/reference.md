@@ -105,9 +105,14 @@ ssh-mcp-server --mcp-transport http --config-file ssh-config.json \
 | `--login-url` | Public address of the server, without a path |
 | `--login-client-id` | At least 20 characters. Someone who does not know it never sees the passphrase form |
 | `--login-redirect-uris` | Exact callback addresses, comma-separated (default: Claude's) |
+| `--login-manual-token` | Explicitly enable the browser-only header-token fallback (off by default) |
 | `--login-minutes` | Hard end of a sign-in (default: 60) |
 | `--login-idle-minutes` | End after this long without a request or running tool call (default: 15) |
 | `--trust-proxy` | Take the client IP from the last `X-Forwarded-For` entry. Only behind a proxy that sets it |
+
+OpenAI clients capable of OAuth use the same pre-registered client ID and empty client secret. Add their exact callback to `--login-redirect-uris`. This server advertises issuer identification and returns the issuer in the authorization response, supporting ChatGPT's stable callback `https://chatgpt.com/connector_platform_oauth_redirect` when the client uses that callback. Never add a wildcard or a callback you do not control or trust.
+
+If a client offers only a static Authorization header, opt in to `--login-manual-token` and open `<public-login-url>/unlock?client_id=YOUR_CLIENT_ID` in a normal external browser. The same passphrase form, CSRF check and rate limiter authorize a temporary session. Copy the resulting `Bearer …` directly to the client's Authorization header; the passphrase never belongs in the client. A fresh unlock replaces the previous session, and all existing hard/idle limits and lock behavior apply. The bearer is not a permanent key and must be replaced after expiry.
 
 The server does not start if an HTTP token, a password, a private key, an agent or a sudo password is configured as well.
 

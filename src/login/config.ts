@@ -13,6 +13,7 @@ export interface LoginConfig {
   lifetimeMs: number;
   idleMs: number;
   trustProxy: boolean;
+  manualToken: boolean;
 }
 
 export const LOGIN_OPTIONS = {
@@ -23,6 +24,7 @@ export const LOGIN_OPTIONS = {
   "login-minutes": { type: "string" },
   "login-idle-minutes": { type: "string" },
   "trust-proxy": { type: "boolean" },
+  "login-manual-token": { type: "boolean" },
 } as const;
 
 type LoginValues = { [name in keyof typeof LOGIN_OPTIONS]?: string | boolean };
@@ -53,7 +55,7 @@ export function parseLogin(
   const encryptedKey = configured.trim();
   if (!encryptedKey) {
     // A blank value was meant to turn login mode on. Going on without it could leave the server open.
-    if (file || configured || values["login-url"] || values["login-client-id"]) {
+    if (file || configured || values["login-url"] || values["login-client-id"] || values["login-manual-token"]) {
       throw new Error("Login mode needs an encrypted private key");
     }
     return undefined;
@@ -91,5 +93,6 @@ export function parseLogin(
     lifetimeMs: minutes(values["login-minutes"], 60, "login-minutes"),
     idleMs: minutes(values["login-idle-minutes"], 15, "login-idle-minutes"),
     trustProxy: values["trust-proxy"] === true,
+    manualToken: values["login-manual-token"] === true,
   };
 }

@@ -255,7 +255,8 @@ export class McpHttpServer {
 
       const login = this.login;
       const loginPath = login !== undefined && pathname !== this.config.path &&
-        (["/authorize", "/token"].includes(pathname) || pathname.startsWith("/.well-known/oauth-"));
+        (["/authorize", "/token"].includes(pathname) || pathname.startsWith("/.well-known/oauth-") ||
+          (pathname === "/unlock" && this.config.login?.manualToken === true));
       if (pathname !== this.config.path && !loginPath) {
         writeJson(res, 404, {
           jsonrpc: "2.0",
