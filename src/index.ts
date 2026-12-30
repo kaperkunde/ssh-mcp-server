@@ -47,6 +47,7 @@ Options:
   --login-redirect-uris <urls>    Login mode: allowed callbacks (default: Claude's)
   --login-minutes <n>             Login mode: hard end of a sign-in (default: 60)
   --login-idle-minutes <n>        Login mode: end after no use (default: 15)
+  --login-manual-token            Login mode: opt in to a browser-only, expiring bearer token for header-only clients
   --trust-proxy                   Login mode: take the client IP from the proxy's X-Forwarded-For
   --version, -v                   Print package version
   --help                          Print this help message

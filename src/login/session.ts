@@ -81,6 +81,11 @@ export class LoginSession {
     const privateKey = unwrapKey(grant.wrappedKey, code);
     if (!privateKey) return undefined;
 
+    return this.start(privateKey);
+  }
+
+  /** Issue the same bounded session after a verified, interactive passphrase sign-in. */
+  start(privateKey: Buffer): { accessToken: string; expiresIn: number } {
     this.lock("a new sign-in");
     const accessToken = randomToken();
     const now = Date.now();

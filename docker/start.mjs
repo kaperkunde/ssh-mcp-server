@@ -50,11 +50,13 @@ if (loginMode) {
   const options = {
     "--login-url": env.SSH_MCP_LOGIN_URL,
     "--login-client-id": env.SSH_MCP_LOGIN_CLIENT_ID,
+    "--login-redirect-uris": env.SSH_MCP_LOGIN_REDIRECT_URIS,
     "--login-minutes": env.SSH_MCP_LOGIN_MINUTES,
     "--login-idle-minutes": env.SSH_MCP_LOGIN_IDLE_MINUTES,
   };
   // One argument each: a client ID may start with a dash.
   for (const [name, value] of Object.entries(options)) if (value) process.argv.push(`${name}=${value}`);
+  if (env.SSH_MCP_LOGIN_MANUAL_TOKEN === "1") process.argv.push("--login-manual-token");
   if (env.SSH_MCP_TRUST_PROXY === "1") process.argv.push("--trust-proxy");
 }
 await import("./build/index.js");

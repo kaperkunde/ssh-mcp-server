@@ -13,6 +13,7 @@ import { generateLoginKey } from '../build/cli/keygen.js';
 import { CommandLineParser } from '../build/cli/command-line-parser.js';
 import { decryptPrivateKey, encryptPrivateKey } from '../build/login/crypto.js';
 import { clientKey, SignInLimiter } from '../build/login/limiter.js';
+import { LoginServer } from '../build/login/oauth.js';
 import { LoginSession, signedInRequest } from '../build/login/session.js';
 import { SSHConnectionManager } from '../build/services/ssh-connection-manager.js';
 
@@ -20,6 +21,7 @@ const { Server, utils } = createRequire(import.meta.url)('ssh2');
 const entrypoint = path.resolve('build/index.js');
 const PASSPHRASE = 'throwaway test passphrase';
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
+const OPENAI_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const s256 = (value) => createHash('sha256').update(value).digest('base64url');
 
 describe('login key encryption', () => {
@@ -173,8 +175,22 @@ describe('login mode configuration', () => {
     assert.equal(parsed.http.login.lifetimeMs, 3_600_000);
     assert.equal(parsed.http.login.idleMs, 900_000);
     assert.deepEqual(parsed.http.login.redirectUris, [CALLBACK]);
+    assert.equal(parsed.http.login.manualToken, false);
     assert.deepEqual(parsed.http.allowedHosts, ['mcp.example.com']);
     assert.equal(parsed.configs.a.keyFromLogin, true);
+  });
+
+  it('accepts explicit exact OpenAI callback and opt-in manual token mode', () => {
+    const parsed = parse(...ssh(), ...http, ...login, '--login-redirect-uris', `${CALLBACK},${OPENAI_CALLBACK}`, '--login-manual-token');
+    assert.deepEqual(parsed.http.login.redirectUris, [CALLBACK, OPENAI_CALLBACK]);
+    assert.equal(parsed.http.login.manualToken, true);
+  });
+
+  it('does not expose the manual route by default', async () => {
+    const parsed = parse(...ssh(), ...http, ...login);
+    const server = new LoginServer(parsed.http.login, '/mcp', () => {});
+    assert.equal(await server.handle(new Request('https://mcp.example.com/unlock?client_id=' + 'c'.repeat(32)), '192.0.2.1'), undefined);
+    server.close();
   });
 
   it('refuses any other credential and unsafe settings', () => {
@@ -190,6 +206,36 @@ describe('login mode configuration', () => {
     assert.throws(() => parse(...ssh(), ...http, ...login.slice(0, 2), '--login-client-id', 'short'), /login-client-id/);
     assert.throws(() => parse(...ssh(), ...http, ...login, '--login-minutes', '0'), /login-minutes/);
   });
+});
+
+it('Docker entrypoint forwards exact callback and optional manual token settings', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-mcp-wrapper-'));
+  try {
+    fs.copyFileSync('docker/start.mjs', path.join(directory, 'start.mjs'));
+    fs.mkdirSync(path.join(directory, 'build'));
+    fs.writeFileSync(path.join(directory, 'build/index.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
+    const env = {
+      ...process.env,
+      SSH_MCP_ENCRYPTED_KEY: 'synthetic-key-for-wrapper-test',
+      SSH_MCP_LOGIN_CLIENT_ID: '-test-client-id-1234567890',
+      SSH_MCP_LOGIN_URL: 'https://mcp.example.com',
+      SSH_MCP_LOGIN_REDIRECT_URIS: `${CALLBACK},${OPENAI_CALLBACK}`,
+      SSH_MCP_LOGIN_MANUAL_TOKEN: '1',
+    };
+    delete env.SSH_MCP_CONFIG_JSON;
+    delete env.SSH_MCP_PRIVATE_KEY_BASE64;
+    const result = spawnSync(process.execPath, [path.join(directory, 'start.mjs')], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const args = JSON.parse(result.stdout);
+    assert.ok(args.includes(`--login-redirect-uris=${CALLBACK},${OPENAI_CALLBACK}`));
+    assert.ok(args.includes('--login-manual-token'));
+    assert.ok(args.includes('--login-client-id=-test-client-id-1234567890'));
+    const disabled = spawnSync(process.execPath, [path.join(directory, 'start.mjs')], { env: { ...env, SSH_MCP_LOGIN_MANUAL_TOKEN: '0' }, encoding: 'utf8' });
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.ok(!JSON.parse(disabled.stdout).includes('--login-manual-token'));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 it('a blank encrypted key does not start an open server', () => {
@@ -355,6 +401,7 @@ describe('login mode over HTTP and SSH', () => {
     child = spawn(process.execPath, [
       entrypoint, '--mcp-transport', 'http', '--http-port', String(port), '--trust-proxy',
       '--encrypted-key-file', keyFile, '--login-url', base, '--login-client-id', clientId,
+      '--login-redirect-uris', `${CALLBACK},${OPENAI_CALLBACK}`, '--login-manual-token',
       '--ssh', JSON.stringify({
         name: 'test', host: '127.0.0.1', port: sshServer.address().port, username: 'test', hostKeyFingerprint: fingerprint,
       }),
@@ -380,8 +427,7 @@ describe('login mode over HTTP and SSH', () => {
     };
     return `${base}/authorize?${new URLSearchParams(query)}`;
   };
-  const submit = async (passphrase, { ip = '192.0.2.10', origin = base, cookie } = {}) => {
-    const url = authorizeUrl();
+  const submit = async (passphrase, { ip = '192.0.2.10', origin = base, cookie, url = authorizeUrl() } = {}) => {
     const page = await fetch(url);
     const csrf = /name="csrf" value="([^"]+)"/.exec(await page.text())[1];
     return fetch(url, {
@@ -552,6 +598,49 @@ describe('login mode over HTTP and SSH', () => {
     assert.equal((await mcp({ method: 'tools/list' }, `Bearer ${token}`)).status, 401);
     await signIn();
     assert.match(await call('execute-command', { cmdString: 'again' }), /ran again/);
+  });
+
+  it('only accepts the explicitly configured OpenAI callback and returns issuer', async () => {
+    const url = authorizeUrl({ redirect_uri: OPENAI_CALLBACK });
+    const response = await submit(PASSPHRASE, { url });
+    assert.equal(response.status, 303);
+    const target = new URL(response.headers.get('location'));
+    assert.equal(target.origin + target.pathname, OPENAI_CALLBACK);
+    assert.equal(target.searchParams.get('iss'), base);
+    const tokens = await (await redeem(target.searchParams.get('code'), OPENAI_CALLBACK)).json();
+    assert.equal(tokens.token_type, 'Bearer');
+    token = tokens.access_token;
+    assert.equal((await mcp({ method: 'tools/list' }, `Bearer ${token}`)).status, 200);
+    for (const redirect_uri of [`${OPENAI_CALLBACK}/`, 'https://chatgpt.com/connector/oauth/unknown']) {
+      assert.equal((await fetch(authorizeUrl({ redirect_uri }))).status, 400);
+    }
+  });
+
+  it('issues a temporary header only after a valid owner form, replaces the old token, and locks normally', async () => {
+    const url = `${base}/unlock?client_id=${encodeURIComponent(clientId)}`;
+    for (const invalid of [`${base}/unlock`, `${url}&client_id=${clientId}`, `${base}/unlock?client_id=wrong`]) {
+      const denied = await fetch(invalid);
+      assert.equal(denied.status, 400);
+      assert.ok(!(await denied.text()).includes('name="passphrase"'));
+    }
+    assert.equal((await submit(PASSPHRASE, { url, origin: 'https://evil.example' })).status, 403);
+    assert.equal((await submit(PASSPHRASE, { url, cookie: '__Host-ssh-mcp-login=forged' })).status, 403);
+    assert.equal((await submit('wrong', { url })).status, 401);
+    const previous = token;
+    const response = await submit(PASSPHRASE, { url });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('location'), null);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    const html = await response.text();
+    token = /value="Bearer ([A-Za-z0-9_-]+)"/.exec(html)[1];
+    assert.ok(token.length >= 32);
+    assert.equal((await mcp({ method: 'tools/list' }, `Bearer ${previous}`)).status, 401);
+    assert.equal((await mcp({ method: 'tools/list' })).status, 401);
+    assert.equal((await mcp({ method: 'tools/list' }, `Bearer ${token}`)).status, 200);
+    assert.match(await call('lock'), /Locked/);
+    assert.equal((await mcp({ method: 'tools/list' }, `Bearer ${token}`)).status, 401);
   });
 
   it('never logs the passphrase, a token or the key', () => {
